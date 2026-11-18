@@ -4,7 +4,13 @@ tools - Paquete de herramientas MCP.
 Cada módulo contiene herramientas para una categoría específica.
 Todos los módulos exponen una función register(mcp_instance) que
 registra las herramientas con el servidor MCP.
+
+Al final de `register_all_tools()` se aplica la política de seguridad
+(core/policy.apply_policy): clasifica cada tool registrada en L0/L1/L2,
+pone en cuarentena las no declaradas y aplica el gate confirm=true a L1.
 """
+
+import logging
 
 from .connectivity import register as register_connectivity
 from .users import register as register_users
@@ -28,13 +34,19 @@ from .windows import (
 from .linux import register_linux_tools
 from .workflows import register_workflows
 
+logger = logging.getLogger("tools")
 
-def register_all_tools(mcp_instance) -> None:
+
+def register_all_tools(mcp_instance):
     """
-    Registra todas las herramientas con el servidor MCP.
+    Registra todas las herramientas con el servidor MCP y aplica la política
+    de seguridad (L0/L1/L2) al registro resultante.
 
     Args:
         mcp_instance: Instancia del servidor MCP (FastMCP).
+
+    Returns:
+        core.policy.PolicyReport: reporte de la política aplicada.
     """
     register_connectivity(mcp_instance)
     register_users(mcp_instance)
@@ -58,3 +70,10 @@ def register_all_tools(mcp_instance) -> None:
     register_linux_tools(mcp_instance)
     # Fase 5 workflows compuestos idempotentes (provision/health/share/evidence).
     register_workflows(mcp_instance)
+    # Fase 3: la taxonomía de core/constants.py deja de ser decorativa.
+    # Clasifica L0/L1/L2, pone en cuarentena lo no declarado y envuelve L1.
+    from core.policy import apply_policy
+
+    policy_report = apply_policy(mcp_instance)
+    logger.info("Política de seguridad aplicada:\n%s", policy_report.summary())
+    return policy_report

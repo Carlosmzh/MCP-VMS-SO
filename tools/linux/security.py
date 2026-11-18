@@ -5,9 +5,9 @@ Política de contraseñas vía chage/login.defs, carpetas compartidas
 vía configuración Samba y firewall vía ufw.
 """
 
+import base64
 import json
 import logging
-import shlex
 from datetime import datetime
 
 from core.config import get_machine
@@ -17,6 +17,11 @@ from core.validation import validate_not_empty, require_confirmation
 mcp = None
 
 logger = logging.getLogger(__name__)
+
+
+def _sq(text: str) -> str:
+    """Comilla simple segura para shell remoto."""
+    return "'" + str(text).replace("'", "'\"'\"'") + "'"
 
 
 from core.audit import audit_log
@@ -131,28 +136,61 @@ def register(mcp_instance):
     def create_shared_folder_linux(
         machine: str, name: str, path: str, description: str = "", confirm: bool = False
     ) -> str:
-        """Crea una carpeta compartida Samba en Linux (requiere confirm)."""
+        """Crea una carpeta compartida Samba en Linux (requiere confirm).
+
+        Mismas guardas que su gemelo L2 samba_create_share_linux: backup .bak,
+        mkdir -p, append del bloque, testparm (si falla restaura .bak y
+        aborta), restart smbd y verificacion. Si el share ya existe devuelve
+        ok con already_exists=true sin modificar nada.
+        """
         require_confirmation(confirm, "create_shared_folder_linux")
         validate_not_empty(machine, "machine")
         validate_not_empty(name, "name")
         validate_not_empty(path, "path")
         data = get_machine(machine)
 
-        q_path = shlex.quote(path)
-        q_name = shlex.quote(f"[{name}]")
-        q_comment = shlex.quote(description or name)
-        command = (
-            f"sudo -n mkdir -p {q_path} && "
-            f"{{ echo {q_name}; echo '   path = {path}'; echo '   comment = {description or name}'; "
-            f"echo '   browseable = yes'; echo '   read only = no'; }} | "
-            f"sudo -n tee -a /etc/samba/smb.conf > /dev/null && echo 'SHARE_CREATED_OK'"
-        )
-        _ = (q_comment,)
+        block = [
+            f"[{name}]",
+            f"   path = {path}",
+            f"   comment = {description or name}",
+            "   browseable = yes",
+            "   read only = no",
+        ]
+        printf_lines = "; ".join(f"printf '%s\\n' {_sq(line)}" for line in block)
+
+        inner_lines = [
+            "set -euo pipefail",
+            "CONF='/etc/samba/smb.conf'",
+            "BAK='/etc/samba/smb.conf.bak'",
+            f"SHARE={_sq(name)}",
+            f"SHARE_PATH={_sq(path)}",
+            'if [ ! -f "$CONF" ]; then echo "NO_SAMBA_CONFIG: $CONF" >&2; exit 1; fi',
+            'if grep -qF "[$SHARE]" "$CONF" 2>/dev/null; then '
+            'echo "SHARE_ALREADY_EXISTS: $SHARE"; exit 0; fi',
+            'sudo -n cp -a "$CONF" "$BAK" && echo "BACKUP_OK: $BAK"',
+            'sudo -n mkdir -p "$SHARE_PATH"',
+            'TMP="$(mktemp /tmp/mcp-samba.XXXXXX)"',
+            f"( {printf_lines}; ) > \"$TMP\"",
+            'sudo -n tee -a "$CONF" < "$TMP" > /dev/null',
+            'rm -f "$TMP"',
+            "if ! sudo -n testparm -s > /dev/null 2>&1; then "
+            "echo 'TESTPARM_FAILED: restaurando .bak' >&2; "
+            'sudo -n cp -a "$BAK" "$CONF"; exit 1; fi',
+            "sudo -n systemctl restart smbd 2>/dev/null || sudo -n service smbd restart",
+            'sudo -n testparm -s 2>/dev/null | grep -A5 -F "[$SHARE]" || true',
+            "echo 'SHARE_CREATED_OK'",
+        ]
+        inner = "\n".join(inner_lines) + "\n"
+        outer = base64.b64encode(inner.encode("utf-8")).decode("ascii")
+        command = f"echo '{outer}' | base64 -d | bash -s"
 
         result = run_process(
             build_ssh_args(data["ssh_host"], command),
-            timeout=30,
+            timeout=120,
         )
+        out = clean_output(result)
+        if "SHARE_ALREADY_EXISTS" in str(out.get("stdout", "")):
+            out["already_exists"] = True
 
         audit_log("create_shared_folder_linux", machine, f"name={name} path={path}")
-        return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
+        return json.dumps(out, ensure_ascii=False, indent=2)

@@ -7,9 +7,11 @@ soportando tanto Windows (Get-WinEvent) como Linux (journalctl).
 
 import json
 import logging
+import shlex
 from datetime import datetime
 
 from core.config import get_machine, IS_WINDOWS
+from core.ps_escape import escape_ps_single_quote
 from core.ssh import build_ssh_args, run_process, clean_output
 from core.validation import validate_not_empty, validate_lines
 
@@ -49,15 +51,16 @@ def register(mcp_instance):
         os_type = data.get("os", "unknown")
 
         if os_type == "windows":
+            esc_source = escape_ps_single_quote(source)
             command = (
-                f"Get-WinEvent -LogName '{source}' -MaxEvents {lines} -ErrorAction SilentlyContinue | "
+                f"Get-WinEvent -LogName '{esc_source}' -MaxEvents {lines} -ErrorAction SilentlyContinue | "
                 f"Select-Object TimeCreated,Id,LevelDisplayName,ProviderName,Message | "
                 f"ConvertTo-Json -Compress"
             )
             timeout = 60
         elif os_type == "linux":
             command = (
-                f"journalctl -u {source} -n {lines} "
+                f"journalctl -u {shlex.quote(source)} -n {lines} "
                 f"--no-pager --output=short-iso"
             )
             timeout = 30
@@ -83,8 +86,9 @@ def register(mcp_instance):
         validate_lines(lines)
         data = get_machine(machine)
 
+        esc_log_name = escape_ps_single_quote(log_name)
         command = (
-            f"Get-WinEvent -LogName '{log_name}' -MaxEvents {lines} -ErrorAction SilentlyContinue | "
+            f"Get-WinEvent -LogName '{esc_log_name}' -MaxEvents {lines} -ErrorAction SilentlyContinue | "
             f"Select-Object TimeCreated,Id,LevelDisplayName,ProviderName,Message | "
             f"ConvertTo-Json -Compress"
         )

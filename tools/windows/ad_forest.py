@@ -11,7 +11,9 @@ Tools L2 (doble confirmación, sin auto-reboot):
 Nada hardcodeado: el nombre de dominio es parámetro (validate_domain_fqdn).
 El password DSRM viaja como password_b64 (b64 efímero del usuario) y en la VM
 se convierte a SecureString vía FromBase64String; nunca en claro, nunca en
-logs ni en el JSON de retorno (command redactado).
+logs ni en el JSON de retorno: se redactan command, stdout Y stderr (b64 +
+secreto en claro), porque PowerShell con $ErrorActionPreference='Stop' eco la
+línea que falla y esa línea lleva `$pwB64='<credencial>'`.
 Scripts largos via base64 UTF-16LE (patrón tools/advanced.py).
 """
 
@@ -33,6 +35,35 @@ logger = logging.getLogger(__name__)
 
 TIMEOUT_ROLES = 600
 TIMEOUT_FOREST = 600
+
+
+def _redact_secrets(result: dict, *secrets: str) -> dict:
+    """Reemplaza secretos en command/stdout/stderr por ***.
+
+    Fase 5: antes solo se redactaba `command`. Con `$ErrorActionPreference='Stop'`
+    PowerShell eco la línea infractora en stderr ante cualquier error de parseo
+    o runtime, y esa línea contiene `$pwB64='<credencial en base64>'`: el secreto
+    se escapaba al JSON de retorno (y con él, al contexto del modelo y a la
+    transcripción). Se aplica el mismo redactor de tools/users.py a stdout y
+    stderr, pasando TANTO el base64 como el secreto en claro (este último puede
+    aparecer en el mensaje de error de cmdlets como Set-ADAccountPassword).
+    """
+    redacted_cmd = []
+    for part in result.get("command", []):
+        text = str(part)
+        for s in secrets:
+            if s:
+                text = text.replace(s, "***")
+        redacted_cmd.append(text)
+    if isinstance(result.get("command"), list):
+        result["command"] = ["REDACTED"] if any("***" in c for c in redacted_cmd) else redacted_cmd
+    for key in ("stdout", "stderr"):
+        text = str(result.get(key, ""))
+        for s in secrets:
+            if s:
+                text = text.replace(s, "***")
+        result[key] = text
+    return result
 
 
 def _invoke_ps_b64(data: dict, script: str, timeout: int) -> dict:
@@ -126,7 +157,7 @@ def register_ad_forest(mcp_instance):
         """Crea bosque/dominio nuevo (IRREVERSIBLE). L2 ACK_IRREVERSIBLE + eco domain_name. Sin auto-reboot: devuelve reboot_required."""
         validate_not_empty(machine, "machine")
         validate_domain_fqdn(domain_name)
-        validate_password_b64(safe_mode_pw_b64)
+        dsrm_plain = validate_password_b64(safe_mode_pw_b64)
         dry = _dry_run(machine, confirm, acknowledge, ack_text,
                        ACK_IRREVERSIBLE, domain_name_confirm, domain_name,
                        "ad_install_forest")
@@ -154,6 +185,9 @@ def register_ad_forest(mcp_instance):
         result["machine"] = machine
         result["os"] = data.get("os", "unknown")
         result["reboot_required"] = True
+        # stdout/stderr ANTES de tocar command: el eco de la línea que falla
+        # puede contener el b64 del DSRM o el secreto ya decodificado.
+        _redact_secrets(result, safe_mode_pw_b64.strip(), dsrm_plain)
         result["command"] = "[redacted ad_install_forest]"
         audit_log("ad_install_forest", machine,
                   f"L2-ACK bosque nuevo domain={domain_name} install_dns={install_dns}")

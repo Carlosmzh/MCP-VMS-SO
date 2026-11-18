@@ -137,19 +137,48 @@ class TestConstants:
         assert "run_command_linux" in DESTRUCTIVE_TOOLS
         assert "set_ip_address" in DESTRUCTIVE_TOOLS
 
+    # Las 20 tools L2 que deben estar declaradas. `join_domain` NO aparece:
+    # se eliminó de core/constants.py porque era una entrada MUERTA (ningún
+    # `@mcp.tool()` define `join_domain`; la tool real es `ad_join_domain`,
+    # tools/windows/ad_org.py). Ver test_irreversible_has_no_dead_entries.
+    IRREVERSIBLE_EXPECTED = (
+        "ad_install_forest", "ad_install_roles",
+        "ad_join_domain", "set_ip_address", "set_ip_address_linux",
+        "set_dns_server", "set_dns_server_linux", "netplan_set_linux",
+        "netplan_apply_linux", "realm_join_linux", "realm_leave_linux",
+        "share_create", "ntfs_grant", "samba_create_share_linux",
+        "ad_create_ou", "ad_create_group", "ad_create_user",
+        "ad_create_computer", "ad_set_password",
+        "ad_restart_after_promote",
+    )
+
     def test_irreversible_content(self):
-        for tool in (
-            "ad_install_forest", "ad_install_roles", "join_domain",
-            "ad_join_domain", "set_ip_address", "set_ip_address_linux",
-            "set_dns_server", "set_dns_server_linux", "netplan_set_linux",
-            "netplan_apply_linux", "realm_join_linux", "realm_leave_linux",
-            "share_create", "ntfs_grant", "samba_create_share_linux",
-            "ad_create_ou", "ad_create_group", "ad_create_user",
-            "ad_create_computer", "ad_set_password",
-            "ad_restart_after_promote",
-        ):
+        for tool in self.IRREVERSIBLE_EXPECTED:
             assert tool in IRREVERSIBLE_TOOLS
         assert isinstance(IRREVERSIBLE_TOOLS, frozenset)
+
+    def test_irreversible_has_no_dead_entries(self):
+        """
+        Ninguna entrada de IRREVERSIBLE_TOOLS puede nombrar una tool que no
+        exista en el registro: una entrada muerta documenta una protección que
+        nadie tiene (el fallo que motivó borrar `join_domain`).
+        """
+        from tests.conftest_policy import extract_registered_tools, iter_tool_modules
+
+        registered: set[str] = set()
+        for module in iter_tool_modules():
+            registered.update(extract_registered_tools(module).keys())
+
+        dead = sorted(IRREVERSIBLE_TOOLS - registered)
+        assert dead == [], (
+            f"Entradas muertas en IRREVERSIBLE_TOOLS (no hay @mcp.tool() con "
+            f"ese nombre): {dead}"
+        )
+        # El alias de dominio que se borró no debe reaparecer, y su tool real
+        # debe seguir clasificada como L2.
+        assert "join_domain" not in registered
+        assert "ad_join_domain" in registered
+        assert "join_domain" not in IRREVERSIBLE_TOOLS
 
 
 class TestValidators:

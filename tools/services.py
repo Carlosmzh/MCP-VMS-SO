@@ -10,6 +10,7 @@ import logging
 from datetime import datetime
 
 from core.config import get_machine
+from core.constants import CRITICAL_SERVICES_DENYLIST
 from core.ps_escape import escape_ps_single_quote
 from core.ssh import build_ssh_args, run_process, clean_output
 from core.validation import validate_not_empty, require_confirmation
@@ -17,6 +18,25 @@ from core.validation import validate_not_empty, require_confirmation
 mcp = None
 
 logger = logging.getLogger(__name__)
+
+# Comparación case-insensitive del denylist de servicios críticos.
+# Se calcula UNA vez a nivel de módulo (nunca por llamada).
+_CRITICAL_SERVICES_CI: frozenset = frozenset(
+    str(s).strip().lower() for s in CRITICAL_SERVICES_DENYLIST
+)
+
+CRITICAL_SERVICE_REFUSAL = (
+    "'{service}' es un servicio crítico del sistema y está protegido por "
+    "política. Detenerlo o reiniciarlo degradaría la seguridad o la "
+    "estabilidad de la VM. Si realmente lo necesitas, usa el acceso directo "
+    "a la consola de la VM."
+)
+
+
+def _assert_service_not_critical(service: str) -> None:
+    """Rechaza servicios críticos del sistema (denylist case-insensitive)."""
+    if str(service).strip().lower() in _CRITICAL_SERVICES_CI:
+        raise ValueError(CRITICAL_SERVICE_REFUSAL.format(service=service))
 
 
 from core.audit import audit_log
@@ -71,10 +91,12 @@ def register(mcp_instance):
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def start_service(machine: str, service: str) -> str:
-        """Inicia un servicio detenido."""
+    def start_service(machine: str, service: str, confirm: bool = False) -> str:
+        """Inicia un servicio detenido (requiere confirm)."""
+        require_confirmation(confirm, "start_service")
         validate_not_empty(machine, "machine")
         validate_not_empty(service, "service")
+        _assert_service_not_critical(service)
         data = get_machine(machine)
 
         esc_svc = escape_ps_single_quote(service)
@@ -97,6 +119,7 @@ def register(mcp_instance):
         require_confirmation(confirm, "stop_service")
         validate_not_empty(machine, "machine")
         validate_not_empty(service, "service")
+        _assert_service_not_critical(service)
         data = get_machine(machine)
 
         esc_svc = escape_ps_single_quote(service)
@@ -114,10 +137,12 @@ def register(mcp_instance):
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def restart_service(machine: str, service: str) -> str:
-        """Reinicia un servicio."""
+    def restart_service(machine: str, service: str, confirm: bool = False) -> str:
+        """Reinicia un servicio (requiere confirm)."""
+        require_confirmation(confirm, "restart_service")
         validate_not_empty(machine, "machine")
         validate_not_empty(service, "service")
+        _assert_service_not_critical(service)
         data = get_machine(machine)
 
         esc_svc = escape_ps_single_quote(service)

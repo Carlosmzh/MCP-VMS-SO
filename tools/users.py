@@ -11,13 +11,71 @@ import logging
 from datetime import datetime
 
 from core.config import get_machine
+from core.constants import PRIVILEGED_GROUPS
 from core.ps_escape import escape_ps_single_quote
+from core.security_gate import ACK_IRREVERSIBLE, require_double_confirm
 from core.ssh import build_ssh_args, run_process, clean_output
 from core.validation import validate_not_empty, require_confirmation
 
 mcp = None
 
 logger = logging.getLogger(__name__)
+
+# Comparación case-insensitive de los grupos privilegiados (Fase 3).
+# Se calcula UNA vez a nivel de módulo (nunca por llamada).
+_PRIVILEGED_GROUPS_CI: frozenset = frozenset(
+    str(g).strip().lower() for g in PRIVILEGED_GROUPS
+)
+
+PLAINTEXT_PASSWORD_WARNING = (
+    "AVISO SEGURIDAD: 'create_user' recibió la contraseña en claro (parámetro "
+    "'password'). Se ha convertido a base64 para no aparecer en la línea de "
+    "comandos de ssh.exe, pero sigue siendo el método obsoleto: cualquier "
+    "proceso local puede leer Win32_Process.CommandLine. Usa 'password_b64' "
+    "(base64 UTF-8). El valor de la contraseña no se registra en ningún log."
+)
+
+
+def _is_privileged_group(group: str) -> bool:
+    """True si el grupo es privilegiado (Administrators, Domain Admins, ...)."""
+    return str(group).strip().lower() in _PRIVILEGED_GROUPS_CI
+
+
+def _group_l2_dry_run(
+    machine: str,
+    group: str,
+    confirm: bool,
+    acknowledge: bool,
+    ack_text: str,
+    echo_group: str,
+    tool: str,
+):
+    """Gate L2 ACK_IRREVERSIBLE con eco del grupo; JSON dry_run o None.
+
+    Solo se aplica a grupos privilegiados: dar de alta a alguien en
+    Administrators es escalada de privilegios, igual que retirarlo deja la
+    cuenta sin permisos y puede romper servicios. Sin el L2 completo
+    retorna dry_run y NO toca SSH (fail-closed, contrato del proyecto).
+    """
+    target = group.strip()
+    # echo_group es lo que el llamador REITE (queda fail-closed si falta o no
+    # coincide); target es lo que se espera. Igual patrón que set_ip_address
+    # (echo_confirm vs ip_address).
+    gate = require_double_confirm(
+        confirm, acknowledge, ack_text, ACK_IRREVERSIBLE,
+        echo_group, target, tool,
+    )
+    if gate["ok"]:
+        return None
+    gate["machine"] = machine
+    gate["echo_group"] = target
+    audit_log(
+        tool,
+        machine,
+        f"dry_run L2 grupo privilegiado={target} "
+        f"missing={','.join(gate.get('missing', []))}",
+    )
+    return json.dumps(gate, ensure_ascii=False, indent=2)
 
 
 def _redact_secrets(result: dict, *secrets: str) -> dict:
@@ -87,9 +145,14 @@ def register(mcp_instance):
         password_b64: str = "",
     ) -> str:
         """
-        Crea un usuario local en la VM.
-        La contraseña se envía de forma segura al proceso PowerShell.
-        Acepta password (compat) o password_b64 (b64 UTF-8, preferido, sin claro en PS).
+        Crea un usuario local en la VM (requiere confirm).
+
+        PASA preferiblemente `password_b64` (base64 del secreto en UTF-8):
+        es el único modo que no expone el texto claro en la línea de comandos
+        de ssh.exe. `password` en claro se acepta por compatibilidad, se
+        convierte internamente a base64 y genera un aviso de seguridad, pero
+        sigue siendo el método obsoleto: cualquier proceso local puede leer
+        Win32_Process.CommandLine. El secreto nunca se registra en logs.
         """
         require_confirmation(confirm, "create_user")
         validate_not_empty(machine, "machine")
@@ -111,25 +174,28 @@ def register(mcp_instance):
 
         if password_b64:
             b64 = password_b64.strip()
-            command = (
-                f"$b64='{b64}'; "
-                f"$secPw = ConvertTo-SecureString ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))) -AsPlainText -Force; "
-                f"New-LocalUser -Name '{esc_user}' -Password $secPw "
-                f"-FullName '{esc_user}' -Description '{esc_desc}' -PasswordNeverExpires; "
-                f"Get-LocalUser -Name '{esc_user}' | "
-                f"Select-Object Name,Enabled,PasswordRequired | ConvertTo-Json -Compress"
-            )
-            secrets = (b64,)
         else:
-            escaped_pw = password.replace("'", "''")
-            command = (
-                f"$secPw = ConvertTo-SecureString '{escaped_pw}' -AsPlainText -Force; "
-                f"New-LocalUser -Name '{esc_user}' -Password $secPw "
-                f"-FullName '{esc_user}' -Description '{esc_desc}' -PasswordNeverExpires; "
-                f"Get-LocalUser -Name '{esc_user}' | "
-                f"Select-Object Name,Enabled,PasswordRequired | ConvertTo-Json -Compress"
+            # Compat (USER DECISION 3.a): el claro se convierte a base64 para
+            # que NUNCA viaje en claro por la línea de comandos de ssh.exe.
+            # El código remoto decodifica UTF-8 ([Text.Encoding]::UTF8).
+            logger.warning(PLAINTEXT_PASSWORD_WARNING)
+            audit_log(
+                "create_user",
+                machine,
+                f"password en claro (DEPRECADO, warning emitted) user={username}",
             )
-            secrets = (password,)
+            b64 = base64.b64encode(password.encode("utf-8")).decode("ascii")
+
+        # Camino único: base64 -> SecureString en la VM, sin claro en argv.
+        command = (
+            f"$b64='{b64}'; "
+            f"$secPw = ConvertTo-SecureString ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))) -AsPlainText -Force; "
+            f"New-LocalUser -Name '{esc_user}' -Password $secPw "
+            f"-FullName '{esc_user}' -Description '{esc_desc}' -PasswordNeverExpires; "
+            f"Get-LocalUser -Name '{esc_user}' | "
+            f"Select-Object Name,Enabled,PasswordRequired | ConvertTo-Json -Compress"
+        )
+        secrets = (b64,)
 
         result = run_process(
             build_ssh_args(data["ssh_host"], command),
@@ -191,12 +257,35 @@ def register(mcp_instance):
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def add_user_to_group(machine: str, username: str, group: str, confirm: bool = False) -> str:
-        """Agrega un usuario a un grupo local."""
+    def add_user_to_group(
+        machine: str,
+        username: str,
+        group: str,
+        confirm: bool = False,
+        acknowledge: bool = False,
+        ack_text: str = "",
+        echo_group: str = "",
+    ) -> str:
+        """
+        Agrega un usuario a un grupo local (requiere confirm).
+
+        Grupo privilegiado (Administrators, Domain Admins, ...): además de L1
+        exige L2 ACK_IRREVERSIBLE con eco del grupo (acknowledge=true,
+        ack_text='SE-QUE-ES-IRREVERSIBLE', echo_group=<el mismo grupo, con las
+        mismas mayúsculas/minúsculas>); sin el
+        L2 completo retorna dry_run sin tocar SSH.
+        """
         require_confirmation(confirm, "add_user_to_group")
         validate_not_empty(machine, "machine")
         validate_not_empty(username, "username")
         validate_not_empty(group, "group")
+        if _is_privileged_group(group):
+            dry = _group_l2_dry_run(
+                machine, group, confirm, acknowledge, ack_text, echo_group,
+                "add_user_to_group",
+            )
+            if dry is not None:
+                return dry
         data = get_machine(machine)
 
         esc_user = escape_ps_single_quote(username)
@@ -211,18 +300,41 @@ def register(mcp_instance):
             timeout=30,
         )
 
-        audit_log("add_user_to_group", machine, f"user={username} group={group}")
+        audit_log(
+            "add_user_to_group",
+            machine,
+            f"user={username} group={group} L2={_is_privileged_group(group)}",
+        )
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
     def remove_user_from_group(
-        machine: str, username: str, group: str, confirm: bool = False
+        machine: str,
+        username: str,
+        group: str,
+        confirm: bool = False,
+        acknowledge: bool = False,
+        ack_text: str = "",
+        echo_group: str = "",
     ) -> str:
-        """Remueve un usuario de un grupo local."""
+        """
+        Remueve un usuario de un grupo local (requiere confirm).
+
+        Grupo privilegiado (Administrators, Domain Admins, ...): además de L1
+        exige L2 ACK_IRREVERSIBLE con eco del grupo; sin el L2 completo
+        retorna dry_run sin tocar SSH.
+        """
         require_confirmation(confirm, "remove_user_from_group")
         validate_not_empty(machine, "machine")
         validate_not_empty(username, "username")
         validate_not_empty(group, "group")
+        if _is_privileged_group(group):
+            dry = _group_l2_dry_run(
+                machine, group, confirm, acknowledge, ack_text, echo_group,
+                "remove_user_from_group",
+            )
+            if dry is not None:
+                return dry
         data = get_machine(machine)
 
         esc_user = escape_ps_single_quote(username)
@@ -237,12 +349,17 @@ def register(mcp_instance):
             timeout=30,
         )
 
-        audit_log("remove_user_from_group", machine, f"user={username} group={group}")
+        audit_log(
+            "remove_user_from_group",
+            machine,
+            f"user={username} group={group} L2={_is_privileged_group(group)}",
+        )
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def enable_user(machine: str, username: str) -> str:
-        """Habilita una cuenta de usuario local."""
+    def enable_user(machine: str, username: str, confirm: bool = False) -> str:
+        """Habilita una cuenta de usuario local (requiere confirm)."""
+        require_confirmation(confirm, "enable_user")
         validate_not_empty(machine, "machine")
         validate_not_empty(username, "username")
         data = get_machine(machine)

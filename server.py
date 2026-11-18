@@ -62,12 +62,41 @@ except ImportError as e:
     )
     sys.exit(1)
 
+SAFETY_INSTRUCTIONS = (
+    "REGLA DE ORO: este MCP administra VMs de laboratorio. NUNCA lo apuntes a "
+    "la maquina que ejecuta el MCP (localhost, 127.0.0.1, ::1, 0.0.0.0 ni "
+    "ninguna IP local): esas son rechazadas por politica de seguridad. "
+    "Usa solo alias/IP de VMs declarados en config/machines.json.\n\n"
+    "Herramientas clasificadas en tres niveles:\n"
+    "- L0 (solo lectura, se pueden llamar sin confirmacion).\n"
+    "- L1 (destructivas): exigen confirm=true. NUNCA las llames sin "
+    "confirm=true: sin ese parametro el servidor las rechaza.\n"
+    "- L2 (irreversibles o con riesgo de cortar la conexion SSH): exigen "
+    "doble confirmacion, ademas de confirm=true hacen falta acknowledge=true, "
+    "ack_text EXACTA (SE-QUE-ES-IRREVERSIBLE, SE-QUE-PUEDO-PERDER-SSH o "
+    "SE-QUE-INSTALA-ROLES segun la tool) y el eco exacto del objetivo "
+    "(por ejemplo el dominio o la IP nueva).\n\n"
+    "ANTES de cualquier herramienta L2: pide al usuario un snapshot de "
+    "VirtualBox de la VM y confirma que tiene la consola abierta. Un cambio de "
+    "IP, de DNS o un apply de netplan puede dejar la VM inalcanzable por SSH "
+    "y sin DNS.\n\n"
+    "Si una herramienta devuelve un bloque con dry_run=true (o un warning de "
+    "confirmacion incompleta), NO la reintentes a ciegas: lee el dry_run, "
+    "muestraselo al usuario, pide las confirmaciones que falten y solo entonces "
+    "repite la llamada con los frenos completos.\n\n"
+    "Prefiere siempre las herramientas de lectura (L0) antes de mutar, y "
+    "verifica el resultado despues (test_ssh, get_system_info, "
+    "check_domain_health)."
+)
+
 mcp = FastMCP(
     name="virtualbox-ssh-mcp",
     instructions=(
-        "MCP local para administrar VMs Windows mediante SSH. "
+        "MCP local para administrar VMs Windows/Linux mediante SSH. "
         "Permite gestionar usuarios, red, servicios, procesos, archivos, "
-        "seguridad, tareas programadas y ejecución remota de comandos."
+        "seguridad, tareas programadas, Active Directory, DNS, shares SMB/Samba "
+        "y ejecucion remota de comandos. "
+        "OBLIGATORIO antes de usarla: " + SAFETY_INSTRUCTIONS
     ),
 )
 
@@ -78,7 +107,7 @@ mcp = FastMCP(
 from tools import register_all_tools
 
 logger.info("Registrando herramientas MCP...")
-register_all_tools(mcp)
+policy_report = register_all_tools(mcp)
 logger.info("Herramientas registradas correctamente.")
 
 # =============================================================================
@@ -92,6 +121,31 @@ if __name__ == "__main__":
     logger.info("Python: %s", sys.version)
     logger.info("Config: %s", MACHINES_FILE)
     logger.info("Logs: %s", LOG_FILE)
+    # Fase 3: la política aplicada a las tools (L0/L1/L2, cuarentena,
+    # modo read-only, allowlist) queda en el log de arranque.
+    logger.info(
+        "Política: %d tool(s) registradas | L0=%d L1=%d L2=%d | cuarentena=%d "
+        "| read-only=%s | allowlist=%s | expuestas=%d",
+        policy_report.total,
+        policy_report.by_level.get("L0", 0),
+        policy_report.by_level.get("L1", 0),
+        policy_report.by_level.get("L2", 0),
+        len(policy_report.quarantined),
+        policy_report.readonly_mode,
+        ",".join(policy_report.allowlist) or "(ninguna)",
+        policy_report.exposed,
+    )
+    if policy_report.quarantined:
+        logger.warning(
+            "Herramientas en cuarentena (no declaradas en core/constants.py): %s",
+            ", ".join(policy_report.quarantined),
+        )
+    if policy_report.ungated_l1:
+        logger.warning(
+            "Herramientas L1 declaradas SIN parametro 'confirm' (siguen sin "
+            "gate propio): %s",
+            ", ".join(policy_report.ungated_l1),
+        )
     logger.info("=" * 60)
 
     try:

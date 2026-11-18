@@ -5,8 +5,11 @@ Proporciona herramientas para listar, consultar, crear y eliminar
 tareas programadas en VMs Windows.
 """
 
+import base64
+import hashlib
 import json
 import logging
+import re
 from datetime import datetime
 
 from core.config import get_machine
@@ -88,20 +91,26 @@ def register(mcp_instance):
         validate_not_empty(action, "action")
         data = get_machine(machine)
 
-        escaped_action = action.replace("'", "''")
+        if trigger_time:
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", trigger_time):
+                raise ValueError("trigger_time debe estar en formato HH:mm")
+
         esc_task = escape_ps_single_quote(task_name)
+        encoded_action = base64.b64encode(action.encode("utf-16-le")).decode("ascii")
 
         if trigger_time:
             command = (
-                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-Command \"{escaped_action}\"'; "
+                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
+                f"-Argument '-EncodedCommand {encoded_action}'; "
                 f"$trigger = New-ScheduledTaskTrigger -Daily -At '{trigger_time}'; "
-                f"Register-ScheduledTask -TaskName '{esc_task}' -Action $action -Trigger $trigger; "
+                f"Register-ScheduledTask -TaskName '{esc_task}' -Action $action -Trigger $trigger -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Limited); "
                 f"Write-Output 'TASK_CREATED_OK'"
             )
         else:
             command = (
-                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-Command \"{escaped_action}\"'; "
-                f"Register-ScheduledTask -TaskName '{esc_task}' -Action $action; "
+                f"$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
+                f"-Argument '-EncodedCommand {encoded_action}'; "
+                f"Register-ScheduledTask -TaskName '{esc_task}' -Action $action -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Limited); "
                 f"Write-Output 'TASK_CREATED_OK'"
             )
 
@@ -110,7 +119,12 @@ def register(mcp_instance):
             timeout=30,
         )
 
-        audit_log("create_scheduled_task", machine, f"task={task_name}")
+        action_hash = hashlib.sha256(action.encode()).hexdigest()[:12]
+        audit_log(
+            "create_scheduled_task",
+            machine,
+            f"task={task_name} action_sha256={action_hash} len={len(action)}",
+        )
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()

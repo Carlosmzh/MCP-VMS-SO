@@ -12,7 +12,7 @@ import shlex
 
 from core.config import get_machine
 from core.ssh import build_ssh_args, run_process, clean_output
-from core.validation import validate_not_empty
+from core.validation import validate_not_empty, require_confirmation
 from core.security_gate import require_double_confirm, ACK_SSH
 from core.validators import (
     validate_dns_ip,
@@ -234,8 +234,9 @@ def register(mcp_instance):
         return json.dumps(clean_output(result, 30000), ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def flush_dns_linux(machine: str) -> str:
-        """Limpia la caché DNS en Linux (resolvectl flush-caches)."""
+    def flush_dns_linux(machine: str, confirm: bool = False) -> str:
+        """Limpia la cache DNS en Linux (resolvectl flush-caches, requiere confirm)."""
+        require_confirmation(confirm, "flush_dns_linux")
         validate_not_empty(machine, "machine")
         data = get_machine(machine)
 

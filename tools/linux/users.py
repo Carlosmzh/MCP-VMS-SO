@@ -11,12 +11,56 @@ import shlex
 from datetime import datetime
 
 from core.config import get_machine
+from core.constants import PRIVILEGED_GROUPS
+from core.security_gate import ACK_IRREVERSIBLE, require_double_confirm
 from core.ssh import build_ssh_args, run_process, clean_output
 from core.validation import validate_not_empty, require_confirmation
 
 mcp = None
 
 logger = logging.getLogger(__name__)
+
+# Comparación case-insensitive de los grupos privilegiados (Fase 3).
+# Se calcula UNA vez a nivel de módulo (nunca por llamada).
+_PRIVILEGED_GROUPS_CI: frozenset = frozenset(
+    str(g).strip().lower() for g in PRIVILEGED_GROUPS
+)
+
+
+def _is_privileged_group(group: str) -> bool:
+    """True si el grupo es privilegiado (Administrators, Domain Admins, ...)."""
+    return str(group).strip().lower() in _PRIVILEGED_GROUPS_CI
+
+
+def _group_l2_dry_run(
+    machine: str,
+    group: str,
+    confirm: bool,
+    acknowledge: bool,
+    ack_text: str,
+    echo_group: str,
+    tool: str,
+):
+    """Gate L2 ACK_IRREVERSIBLE con eco del grupo; JSON dry_run o None."""
+    target = group.strip()
+    # echo_group es lo que el llamador REITE (queda fail-closed si falta o no
+    # coincide); target es lo que se espera. Igual patrón que set_ip_address
+    # (echo_confirm vs ip_address).
+    gate = require_double_confirm(
+        confirm, acknowledge, ack_text, ACK_IRREVERSIBLE,
+        echo_group, target, tool,
+    )
+    if gate["ok"]:
+        return None
+    gate["machine"] = machine
+    gate["echo_group"] = target
+    audit_log(
+        tool,
+        machine,
+        f"dry_run L2 grupo privilegiado={target} "
+        f"missing={','.join(gate.get('missing', []))}",
+    )
+    return json.dumps(gate, ensure_ascii=False, indent=2)
 
 
 def _redact_secrets(result: dict, *secrets: str) -> dict:
@@ -149,12 +193,35 @@ def register(mcp_instance):
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def add_user_to_group_linux(machine: str, username: str, group: str, confirm: bool = False) -> str:
-        """Agrega un usuario Linux a un grupo (usermod -aG, requiere confirm)."""
+    def add_user_to_group_linux(
+        machine: str,
+        username: str,
+        group: str,
+        confirm: bool = False,
+        acknowledge: bool = False,
+        ack_text: str = "",
+        echo_group: str = "",
+    ) -> str:
+        """
+        Agrega un usuario Linux a un grupo (usermod -aG, requiere confirm).
+
+        Grupo privilegiado (Administrators, Domain Admins, ...): además de L1
+        exige L2 ACK_IRREVERSIBLE con eco del grupo (acknowledge=true,
+        ack_text='SE-QUE-ES-IRREVERSIBLE', echo_group=<el mismo grupo, con las
+        mismas mayúsculas/minúsculas>); sin el
+        L2 completo retorna dry_run sin tocar SSH.
+        """
         require_confirmation(confirm, "add_user_to_group_linux")
         validate_not_empty(machine, "machine")
         validate_not_empty(username, "username")
         validate_not_empty(group, "group")
+        if _is_privileged_group(group):
+            dry = _group_l2_dry_run(
+                machine, group, confirm, acknowledge, ack_text, echo_group,
+                "add_user_to_group_linux",
+            )
+            if dry is not None:
+                return dry
         data = get_machine(machine)
 
         command = f"sudo -n /usr/sbin/usermod -aG {shlex.quote(group)} {shlex.quote(username)} && echo 'MEMBER_ADDED_OK'"
@@ -164,18 +231,41 @@ def register(mcp_instance):
             timeout=30,
         )
 
-        audit_log("add_user_to_group_linux", machine, f"user={username} group={group}")
+        audit_log(
+            "add_user_to_group_linux",
+            machine,
+            f"user={username} group={group} L2={_is_privileged_group(group)}",
+        )
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
     def remove_user_from_group_linux(
-        machine: str, username: str, group: str, confirm: bool = False
+        machine: str,
+        username: str,
+        group: str,
+        confirm: bool = False,
+        acknowledge: bool = False,
+        ack_text: str = "",
+        echo_group: str = "",
     ) -> str:
-        """Remueve un usuario Linux de un grupo (gpasswd -d, requiere confirm)."""
+        """
+        Remueve un usuario Linux de un grupo (gpasswd -d, requiere confirm).
+
+        Grupo privilegiado (Administrators, Domain Admins, ...): además de L1
+        exige L2 ACK_IRREVERSIBLE con eco del grupo; sin el L2 completo
+        retorna dry_run sin tocar SSH.
+        """
         require_confirmation(confirm, "remove_user_from_group_linux")
         validate_not_empty(machine, "machine")
         validate_not_empty(username, "username")
         validate_not_empty(group, "group")
+        if _is_privileged_group(group):
+            dry = _group_l2_dry_run(
+                machine, group, confirm, acknowledge, ack_text, echo_group,
+                "remove_user_from_group_linux",
+            )
+            if dry is not None:
+                return dry
         data = get_machine(machine)
 
         command = f"sudo -n /usr/bin/gpasswd -d {shlex.quote(username)} {shlex.quote(group)} && echo 'MEMBER_REMOVED_OK'"
@@ -185,12 +275,17 @@ def register(mcp_instance):
             timeout=30,
         )
 
-        audit_log("remove_user_from_group_linux", machine, f"user={username} group={group}")
+        audit_log(
+            "remove_user_from_group_linux",
+            machine,
+            f"user={username} group={group} L2={_is_privileged_group(group)}",
+        )
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
-    def enable_user_linux(machine: str, username: str) -> str:
-        """Habilita una cuenta de usuario Linux (usermod -U + passwd -u)."""
+    def enable_user_linux(machine: str, username: str, confirm: bool = False) -> str:
+        """Habilita una cuenta de usuario Linux (usermod -U + passwd -u, requiere confirm)."""
+        require_confirmation(confirm, "enable_user_linux")
         validate_not_empty(machine, "machine")
         validate_not_empty(username, "username")
         data = get_machine(machine)

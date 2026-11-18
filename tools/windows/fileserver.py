@@ -8,6 +8,8 @@ share_revoke_access, ntfs_grant (icacls (OI)(CI) + verify Get-Acl).
 
 Seguridad: prohibido Everyone:Full por defecto — cualquier cuenta
 Everyone/Todos se rechaza y se exige al menos 1 grupo. Valida share/UNC.
+Nunca se crean carpetas ni se dan permisos F/M bajo directorios de sistema
+(System32, Windows, Program Files, Boot, ...).
 """
 
 import base64
@@ -27,6 +29,70 @@ mcp = None
 logger = logging.getLogger(__name__)
 
 EVERYONE_ALIASES = ("everyone", "todos", "todo el mundo", "authenticated users")
+
+# Directorios de sistema Windows: ni crear carpetas ni dar permisos ahí.
+# Prefijos normalizados (minúsculas, barra invertida, sin barra final).
+SYSTEM_DIR_PREFIXES = (
+    r"c:\windows",
+    r"c:\windows\system32",
+    r"c:\windows\syswow64",
+    r"c:\program files",
+    r"c:\program files (x86)",
+    r"c:\programdata",
+    r"c:\boot",
+    r"c:\system volume information",
+    r"c:\recovery",
+    r"c:\$recycle.bin",
+)
+
+SYSTEM_DIR_REFUSAL = (
+    "Ruta de sistema rechazada por política: {path!r} resuelve bajo un "
+    "directorio de sistema ({roots}){rights_hint}. Dar permisos o crear "
+    "carpetas ahí deja la VM inservible. Usa una ruta de datos "
+    "(ej. C:\\Shares\\... o D:\\Datos)."
+)
+
+
+def _normalize_windows_path(path: str) -> str:
+    """Normaliza una ruta Windows para comparar: minúsculas, '\\', sin final."""
+    text = str(path).strip().replace("/", "\\")
+    while len(text) > 3 and text.endswith("\\"):
+        text = text[:-1]
+    return text.lower()
+
+
+def _system_dir_hit(path: str) -> str | None:
+    """Devuelve el prefijo de sistema afectado, o None si la ruta es de datos."""
+    norm = _normalize_windows_path(path)
+    candidates = [norm]
+    # '\Windows\...' o '\System32\...' resuelven contra la unidad del sistema.
+    if norm.startswith("\\") and not norm.startswith("\\\\"):
+        candidates.append("c:" + norm)
+    # Variables de entorno que PowerShell expande.
+    for var in ("%systemroot%", "%windir%", "$env:systemroot", "$env:windir"):
+        expanded = norm.replace(var, r"c:\windows")
+        candidates.append(expanded)
+        if expanded.startswith("\\") and not expanded.startswith("\\\\"):
+            candidates.append("c:" + expanded)
+    for candidate in candidates:
+        for prefix in SYSTEM_DIR_PREFIXES:
+            if candidate == prefix or candidate.startswith(prefix + "\\"):
+                return prefix
+    return None
+
+
+def _assert_not_system_path(path: str, rights: str = "") -> None:
+    """Rechaza rutas de sistema cuando se piden permisos de escritura (F/M)."""
+    hit = _system_dir_hit(path)
+    if hit:
+        rights_hint = f" y se piden permisos '{rights}'" if rights else ""
+        raise ValueError(
+            SYSTEM_DIR_REFUSAL.format(
+                path=path,
+                roots=hit,
+                rights_hint=rights_hint,
+            )
+        )
 
 
 def _invoke_ps_b64(data: dict, script: str, timeout: int = SSH_TIMEOUT_DEFAULT) -> dict:
@@ -153,6 +219,8 @@ def register_fileserver(mcp_instance):
         validate_not_empty(machine, "machine")
         validate_share_name(share_name)
         validate_not_empty(folder_path, "folder_path")
+        # Nunca crear carpetas bajo directorios de sistema (C:\Windows\System32\...).
+        _assert_not_system_path(folder_path)
         _validate_share_acls(full or [], change or [], read or [])
         dry = _dry_run(machine, confirm, acknowledge, ack_text, "share_create")
         if dry is not None:
@@ -253,13 +321,20 @@ def register_fileserver(mcp_instance):
     def ntfs_grant(machine: str, folder_path: str, identity: str, rights: str = "RX",
                    confirm: bool = False, acknowledge: bool = False,
                    ack_text: str = "") -> str:
-        """Otorga permiso NTFS (icacls (OI)(CI)) + verify Get-Acl. L2."""
+        """Otorga permiso NTFS (icacls (OI)(CI)) + verify Get-Acl. L2.
+
+        rights=F (control total) y M (modificar) se rechazan bajo directorios
+        de sistema (System32, Windows, Program Files, Boot, ...); usa RX.
+        """
         validate_not_empty(machine, "machine")
         validate_not_empty(folder_path, "folder_path")
         validate_not_empty(identity, "identity")
         if rights not in ("F", "M", "RX"):
             raise ValueError(
                 f"rights no válido: {rights!r}. Usa F (full), M (modify) o RX (lectura).")
+        # F/M sobre rutas de sistema rompen la VM (SYSTEM32, Windows, ...).
+        if rights in ("F", "M"):
+            _assert_not_system_path(folder_path, rights)
         dry = _dry_run(machine, confirm, acknowledge, ack_text, "ntfs_grant")
         if dry is not None:
             return dry

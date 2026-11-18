@@ -9,8 +9,9 @@ ad_join_domain: L2 ACK_IRREVERSIBLE con eco domain_name (domain_name_confirm).
 
 Idempotencia: Get antes de New -> ok:true, already_exists:true.
 Passwords/credenciales como password_b64 (b64 efímero del usuario);
-SecureString vía FromBase64String en remoto. Nunca en logs ni en JSON
-(command redactado).
+SecureString vía FromBase64String en remoto. Nunca en logs ni en JSON:
+se redactan command, stdout Y stderr (b64 + secreto en claro), porque
+PowerShell con $ErrorActionPreference='Stop' eco la línea que falla.
 """
 
 import base64
@@ -64,13 +65,51 @@ def _dry_run(machine: str, confirm: bool, acknowledge: bool, ack_text: str,
     return json.dumps(gate, ensure_ascii=False, indent=2)
 
 
+def _redact_secrets(result: dict, *secrets: str) -> dict:
+    """Reemplaza secretos en command/stdout/stderr por ***.
+
+    Fase 5: antes solo se redactaba `command`. Con `$ErrorActionPreference='Stop'`
+    PowerShell eco la línea infractora en stderr ante cualquier error de parseo
+    o runtime, y esa línea contiene `$pwB64='<credencial en base64>'`: el secreto
+    se escapaba al JSON de retorno (y con él, al contexto del modelo y a la
+    transcripción). Se aplica el mismo redactor de tools/users.py a stdout y
+    stderr, pasando TANTO el base64 como el secreto en claro (este último puede
+    aparecer en el mensaje de error de cmdlets como Set-ADAccountPassword).
+    """
+    if isinstance(result.get("command"), list):
+        redacted_cmd = []
+        for part in result.get("command", []):
+            text = str(part)
+            for s in secrets:
+                if s:
+                    text = text.replace(s, "***")
+            redacted_cmd.append(text)
+        result["command"] = ["REDACTED"] if any("***" in c for c in redacted_cmd) else redacted_cmd
+    for key in ("stdout", "stderr"):
+        text = str(result.get(key, ""))
+        for s in secrets:
+            if s:
+                text = text.replace(s, "***")
+        result[key] = text
+    return result
+
+
 def _finish(result: dict, machine: str, os_type: str, tool: str,
-            detail: str, redact: bool = False) -> str:
-    """Añade already_exists, redacta secreto, audita y serializa."""
+            detail: str, redact: bool = False,
+            secrets: tuple[str, ...] = ()) -> str:
+    """Añade already_exists, redacta secreto, audita y serializa.
+
+    Args:
+        redact: Sustituye `command` por una marca `[redacted <tool>]`.
+        secrets: Credenciales conocidas (b64 + claro) a eliminar de
+            stdout/stderr además de command.
+    """
     out = result.get("stdout", "") or ""
     result["already_exists"] = MARK_EXISTS in out
     result["machine"] = machine
     result["os"] = os_type
+    if secrets:
+        _redact_secrets(result, *secrets)
     if redact:
         result["command"] = f"[redacted {tool}]"
     audit_log(tool, machine, detail)
@@ -267,7 +306,7 @@ def register_ad_org(mcp_instance):
         if "@" not in upn:
             raise ValueError(f"upn no válido: {upn!r}. Debe tener forma usuario@dominio.")
         validate_dn(ou_dn)
-        validate_password_b64(password_b64)
+        user_pw_plain = validate_password_b64(password_b64)
         dry = _dry_run(machine, confirm, acknowledge, ack_text,
                        "", "", "ad_create_user")
         if dry is not None:
@@ -300,7 +339,8 @@ def register_ad_org(mcp_instance):
         )
         return _finish(_invoke_ps_b64(data, script), machine,
                        data.get("os", "unknown"), "ad_create_user",
-                       f"L2-ACK create user sam={sam} ou={ou_dn}", redact=True)
+                       f"L2-ACK create user sam={sam} ou={ou_dn}", redact=True,
+                       secrets=(password_b64.strip(), user_pw_plain))
 
     @mcp.tool()
     def ad_set_password(machine: str, sam: str, password_b64: str,
@@ -309,7 +349,7 @@ def register_ad_org(mcp_instance):
         """Restablece password AD (Set-ADAccountPassword -Reset). L2 + secreto."""
         validate_not_empty(machine, "machine")
         validate_sam(sam)
-        validate_password_b64(password_b64)
+        new_pw_plain = validate_password_b64(password_b64)
         dry = _dry_run(machine, confirm, acknowledge, ack_text,
                        "", "", "ad_set_password")
         if dry is not None:
@@ -328,7 +368,8 @@ def register_ad_org(mcp_instance):
         )
         return _finish(_invoke_ps_b64(data, script), machine,
                        data.get("os", "unknown"), "ad_set_password",
-                       f"L2-ACK set password sam={sam}", redact=True)
+                       f"L2-ACK set password sam={sam}", redact=True,
+                       secrets=(password_b64.strip(), new_pw_plain))
 
     @mcp.tool()
     def ad_enable_user(machine: str, sam: str,
@@ -427,7 +468,7 @@ def register_ad_org(mcp_instance):
         validate_not_empty(machine_client, "machine_client")
         validate_domain_fqdn(domain_name)
         validate_not_empty(domain_cred_user, "domain_cred_user")
-        validate_password_b64(domain_cred_pw_b64)
+        join_pw_plain = validate_password_b64(domain_cred_pw_b64)
         if ou_dn and ou_dn.strip():
             validate_dn(ou_dn)
         if set_dns_to_dc_ip and set_dns_to_dc_ip.strip():
@@ -472,4 +513,5 @@ def register_ad_org(mcp_instance):
                        "ad_join_domain",
                        f"L2-ACK join domain={domain_name} "
                        f"dns_dc={set_dns_to_dc_ip or 'sin-cambio'}",
-                       redact=True)
+                       redact=True,
+                       secrets=(domain_cred_pw_b64.strip(), join_pw_plain))

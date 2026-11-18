@@ -5,11 +5,13 @@ Proporciona herramientas para gestionar políticas de contraseñas
 y carpetas compartidas en VMs Windows.
 """
 
+import hashlib
 import json
 import logging
 from datetime import datetime
 
 from core.config import get_machine
+from core.ps_escape import escape_ps_single_quote
 from core.ssh import build_ssh_args, run_process, clean_output
 from core.validation import validate_not_empty, require_confirmation
 
@@ -76,7 +78,8 @@ def register(mcp_instance):
             timeout=30,
         )
 
-        audit_log("set_password_policy", machine, f"command={command}")
+        digest = hashlib.sha256(command.encode("utf-8", "replace")).hexdigest()[:12]
+        audit_log("set_password_policy", machine, f"cmd_sha256={digest} len={len(command)}")
         return json.dumps(clean_output(result), ensure_ascii=False, indent=2)
 
     @mcp.tool()
@@ -115,17 +118,25 @@ def register(mcp_instance):
         description: str = "",
         confirm: bool = False,
     ) -> str:
-        """Crea una carpeta compartida en la VM."""
+        """
+        Crea una carpeta compartida en la VM (requiere confirm).
+
+        Nota de seguridad: el share se crea con `-ReadAccess Everyone` por
+        decisión explícita del propietario (comportamiento intencionado, no
+        cambiar). name/path/description van escapados para literales PS.
+        """
         require_confirmation(confirm, "create_shared_folder")
         validate_not_empty(machine, "machine")
         validate_not_empty(name, "name")
         validate_not_empty(path, "path")
         data = get_machine(machine)
 
-        escaped_desc = description.replace("'", "''")
+        esc_name = escape_ps_single_quote(name)
+        esc_path = escape_ps_single_quote(path)
+        escaped_desc = escape_ps_single_quote(description)
 
         command = (
-            f"New-SmbShare -Name '{name}' -Path '{path}' "
+            f"New-SmbShare -Name '{esc_name}' -Path '{esc_path}' "
             f"-Description '{escaped_desc}' -ReadAccess Everyone; "
             f"Write-Output 'SHARE_CREATED_OK'"
         )

@@ -11,11 +11,13 @@ from datetime import datetime
 
 from core.config import get_machines, get_machine
 from core.ssh import (
+    SSH_BINARY,
     build_ssh_args,
     build_ping_args,
     run_process,
     clean_output,
     diagnose_ssh_error,
+    validate_host_arg,
     SSH_TEST_TIMEOUT,
     SSH_PING_TIMEOUT,
 )
@@ -83,9 +85,14 @@ def register(mcp_instance):
         data = get_machine(machine)
         host = data["ssh_host"]
 
-        # Obtener IP desde ssh -G
+        # Obtener IP desde ssh -G. El host pasa por validate_host_arg (el
+        # mismo control de _assert_safe_host que usan build_ssh_args y
+        # build_scp_args): sin él, un host que empieza por '-' se inyectaba
+        # en argv y ssh lo consumía como opción ('-oProxyCommand=...' ejecuta
+        # un comando local), no como destino.
+        safe_host = validate_host_arg(host)
         result = run_process(
-            [SSH_BINARY, "-G", host],
+            [SSH_BINARY, "-G", safe_host],
             timeout=SSH_PING_TIMEOUT,
         )
 
@@ -137,7 +144,3 @@ def register(mcp_instance):
 
         audit_log("machine_profile", machine, "ok")
         return json.dumps(profile, ensure_ascii=False, indent=2)
-
-
-# Importar SSH_BINARY que se necesita en check_reachability
-from core.ssh import SSH_BINARY

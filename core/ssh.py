@@ -26,11 +26,47 @@ from .config import (
 # =============================================================================
 
 def _find_binary(name_windows: str, name_unix: str) -> str:
-    """Busca el binario correcto según la plataforma."""
-    if IS_WINDOWS:
-        path = shutil.which(name_windows) or shutil.which(name_unix)
-        return path or name_windows
-    return name_unix
+    """
+    Localiza el binario de la plataforma o falla con un mensaje accionable.
+
+    Antes devolvía el nombre desnudo ("ssh.exe") cuando shutil.which() fallaba,
+    delegando la resolución al PATH de cada subprocess: el fallo aparecía mucho
+    después, como un FileNotFoundError genérico ("Ejecutable no encontrado.
+    Verifica PATH.") sin decir qué faltaba ni cómo instalarlo.
+
+    Args:
+        name_windows: Nombre del ejecutable en Windows (con o sin .exe).
+        name_unix: Nombre del ejecutable en Linux/macOS.
+
+    Returns:
+        Ruta absoluta al ejecutable encontrado.
+
+    Raises:
+        RuntimeError: si el ejecutable no está en el PATH.
+
+    Nota de diseño (Fase 5): esta función se ejecuta a NIVEL DE MÓDULO
+    (SSH_BINARY/SCP_BINARY/PING_BINARY), así que un fallo impide importar
+    core.ssh y, con él, todo el servidor MCP. Es deliberado: sin OpenSSH no
+    existe ninguna herramienta funcional, y un arranque ruidoso con
+    instrucciones es mejor que un fallo difuso en la primera conexión.
+    Verificado en la máquina de desarrollo: shutil.which() resuelve los tres
+    binarios (`C:\\Windows\\System32\\OpenSSH\\ssh.exe`, etc.).
+    """
+    candidates = (name_windows, name_unix) if IS_WINDOWS else (name_unix,)
+    for name in candidates:
+        path = shutil.which(name)
+        if path:
+            return path
+    wanted = " o ".join(repr(name) for name in candidates)
+    raise RuntimeError(
+        f"No se encontró el ejecutable de OpenSSH ({wanted}) en el PATH del sistema.\n"
+        "Instala el cliente OpenSSH:\n"
+        "  - Windows: Configuración > Aplicaciones > Componentes opcionales > "
+        "Agregar > 'Cliente OpenSSH' (o 'Optional Features' > OpenSSH Client).\n"
+        "  - Linux: 'apt install openssh-client' / 'dnf install openssh-clients'.\n"
+        "Comprueba con 'where ssh' (Windows) o 'command -v ssh' (Linux) y reinicia "
+        "el servidor MCP."
+    )
 
 
 SSH_BINARY = _find_binary("ssh.exe", "ssh")
@@ -41,6 +77,65 @@ PING_BINARY = _find_binary("ping.exe", "ping")
 # =============================================================================
 # CONSTRUCCIÓN DE COMANDOS
 # =============================================================================
+
+def _assert_safe_host(host: Any, field: str = "ssh_host") -> str:
+    """
+    Valida un host/hostname destined a ser argumento de ssh/scp/ping.
+
+    Sin este control, un valor que empieza por '-' lo consume la herramienta
+    como OPCIÓN y no como destino: en ssh, '-oProxyCommand=...' ejecuta un
+    comando local; en ping de Windows, '-t <archivo>' escribe un archivo.
+    El destino va SIEMPRE como último elemento de argv, así que un '-t' colado
+    se interpretaría como opción y el proceso podría no terminar nunca.
+
+    Args:
+        host: Valor a validar.
+        field: Nombre del campo para el mensaje de error (ssh_host/hostname).
+
+    Returns:
+        El host normalizado a str (sin espacios en los extremos), listo para usar.
+
+    Raises:
+        ValueError: si está vacío o empieza por '-'.
+    """
+    value = "" if host is None else str(host).strip()
+    if not value:
+        raise ValueError(f"{field} no puede estar vacío.")
+    if value.startswith("-"):
+        raise ValueError(
+            f"{field} inválido: {host!r}. Un host que empieza por '-' sería "
+            "interpretado como una opción del cliente (ssh/scp/ping), no como destino."
+        )
+    return value
+
+
+def validate_host_arg(host: Any, field: str = "ssh_host") -> str:
+    """
+    Valida un host destined a un argv de ssh/scp/ping construido A MANO.
+
+    Los builders de este módulo (build_ssh_args, build_scp_args,
+    build_ping_args) ya validan su destino con _assert_safe_host. Faltaba una
+    vía PÚBLICA para el caso en que la tool compone el argv por su cuenta
+    (p. ej. `ssh -G <host>` en tools/connectivity.py): sin ella, un host que
+    empieza por '-' se colaba en argv sin pasar por el control y lo consumía
+    el cliente como opción ('-oProxyCommand=...' ejecuta un comando local).
+
+    Es un wrapper delgado: NO cambia el comportamiento de ningún builder ni
+    de _assert_safe_host, solo expone el mismo control fuera del módulo.
+
+    Args:
+        host: Valor a validar.
+        field: Nombre del campo para el mensaje de error (ssh_host/hostname).
+
+    Returns:
+        El host normalizado a str (sin espacios en los extremos), apto para
+        ser el último elemento de argv.
+
+    Raises:
+        ValueError: si está vacío o empieza por '-'.
+    """
+    return _assert_safe_host(host, field)
+
 
 def build_ssh_args(
     host: str,
@@ -60,7 +155,12 @@ def build_ssh_args(
 
     Returns:
         Lista de argumentos para subprocess.run().
+
+    Raises:
+        ValueError: si `host` está vacío o empieza por '-' (inyección de
+            opciones, p. ej. '-oProxyCommand=...').
     """
+    safe_host = _assert_safe_host(host)
     args: list[str] = [
         SSH_BINARY,
         "-o", f"ConnectTimeout={connect_timeout}",
@@ -71,7 +171,7 @@ def build_ssh_args(
     if extra_options:
         for key, value in extra_options.items():
             args.extend(["-o", f"{key}={value}"])
-    args.extend([host, command])
+    args.extend([safe_host, command])
     return args
 
 
@@ -96,14 +196,19 @@ def build_scp_args(
 
     Returns:
         Lista de argumentos para subprocess.run().
+
+    Raises:
+        ValueError: si `direction` no es válida, o si `host` está vacío o
+            empieza por '-' (inyección de opciones en ambas direcciones).
     """
     if direction not in ("upload", "download"):
         raise ValueError(
             f"direction debe ser 'upload' o 'download', recibido: {direction!r}."
         )
+    safe_host = _assert_safe_host(host)
     if direction == "upload":
         remote = destination
-        prefix = f"{host}:"
+        prefix = f"{safe_host}:"
         if remote.startswith(prefix):
             remote_part = remote[len(prefix):]
         else:
@@ -113,11 +218,11 @@ def build_scp_args(
             "-o", f"ConnectTimeout={connect_timeout}",
             "-o", "BatchMode=yes",
             source,
-            f"{host}:{remote_part}",
+            f"{safe_host}:{remote_part}",
         ]
     # download: source es remoto, destination es local.
     remote = source
-    prefix = f"{host}:"
+    prefix = f"{safe_host}:"
     if remote.startswith(prefix):
         remote_part = remote[len(prefix):]
     else:
@@ -126,7 +231,7 @@ def build_scp_args(
         SCP_BINARY,
         "-o", f"ConnectTimeout={connect_timeout}",
         "-o", "BatchMode=yes",
-        f"{host}:{remote_part}",
+        f"{safe_host}:{remote_part}",
         destination,
     ]
 
@@ -140,10 +245,16 @@ def build_ping_args(hostname: str) -> list[str]:
 
     Returns:
         Lista de argumentos para subprocess.run().
+
+    Raises:
+        ValueError: si `hostname` está vacío o empieza por '-' (en Windows
+            '-t'/'-w'/'-4' son opciones de ping, no destinos; el destino va
+            último en argv y un valor con guion se consumiría como opción).
     """
+    target = _assert_safe_host(hostname, field="hostname")
     if IS_WINDOWS:
-        return [PING_BINARY, "-n", "1", hostname]
-    return [PING_BINARY, "-c", "1", hostname]
+        return [PING_BINARY, "-n", "1", target]
+    return [PING_BINARY, "-c", "1", target]
 
 
 def scp_destination(host: str, remote_path: str) -> str:
