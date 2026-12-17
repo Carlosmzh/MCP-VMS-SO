@@ -1,18 +1,52 @@
 {
   "machines": {
-    "mi-vm-windows": {
-      "ssh_host": "mi-vm-windows",
+    "windows-ejemplo": {
+      "ssh_host": "windows-ejemplo",
       "os": "windows",
-      "ip": "192.168.10.20",
-      "description": "Windows 11 - estacion de trabajo",
-      "ssh_user": "miusuario"
+      "ip": "192.0.2.10",
+      "description": "Ejemplo ficticio Windows 11. Sustituye ssh_host, ip, vbox_vm y vbox_uuid por los valores reales de tu laboratorio.",
+      "ssh_user": "usuario",
+      "is_target_vm": true,
+      "vbox_vm": "windows-ejemplo-vm",
+      "vbox_uuid": "00000000-0000-4000-8000-000000000001",
+      "vbox_gc_user": "Administrator",
+      "vbox_gc_domain": ""
     },
-    "mi-vm-linux": {
-      "ssh_host": "mi-vm-linux",
+    "servidor-ejemplo": {
+      "ssh_host": "servidor-ejemplo",
+      "os": "windows",
+      "ip": "192.0.2.11",
+      "description": "Ejemplo ficticio Windows Server. vbox_gc_domain se deja vacio para una cuenta local; usa el dominio AD si aplica.",
+      "ssh_user": "Administrador",
+      "is_target_vm": true,
+      "vbox_vm": "servidor-ejemplo-vm",
+      "vbox_uuid": "00000000-0000-4000-8000-000000000002",
+      "vbox_gc_user": "Administrator",
+      "vbox_gc_domain": ""
+    },
+    "linux-ejemplo": {
+      "ssh_host": "linux-ejemplo",
       "os": "linux",
-      "ip": "192.168.10.30",
-      "description": "Linux Mint - laboratorio",
-      "ssh_user": "miusuario"
+      "ip": "192.0.2.12",
+      "description": "Ejemplo ficticio Linux (Mint/Ubuntu). vbox_gc_user suele ser el mismo ssh_user con sudo configurado.",
+      "ssh_user": "usuario",
+      "is_target_vm": true,
+      "vbox_vm": "linux-ejemplo-vm",
+      "vbox_uuid": "00000000-0000-4000-8000-000000000003",
+      "vbox_gc_user": "usuario",
+      "vbox_gc_domain": ""
+    },
+    "ubuntu-ejemplo": {
+      "ssh_host": "ubuntu-ejemplo",
+      "os": "linux",
+      "ip": "192.0.2.13",
+      "description": "Ejemplo ficticio Ubuntu Server. Los secretos NUNCA van aqui: se envian por llamada como password_b64.",
+      "ssh_user": "usuario",
+      "is_target_vm": true,
+      "vbox_vm": "ubuntu-ejemplo-vm",
+      "vbox_uuid": "00000000-0000-4000-8000-000000000004",
+      "vbox_gc_user": "usuario",
+      "vbox_gc_domain": ""
     }
   }
 }
